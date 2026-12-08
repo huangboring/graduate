@@ -23,22 +23,22 @@ def restrict_sources(frames, sources):
 
 
 @torch.no_grad()
-def evaluate_policies(data, model, selector, config, windows):
+def evaluate_policies(data, model, selector, config, windows=None, batch_size=16):
     from .fit_triangulated import _run
     selector.eval()
     methods, reference = {}, None
     for name, mode in [('Learned', 'learned'), ('Local only', 'local'),
                        ('All sources', 'all'), ('Random (matched count)', 'random')]:
         rows, _, _ = _run(data, model, selector, config, mode, 2026, windows,
-                          match_rows=reference if mode == 'random' else None)
+                         match_rows=reference if mode == 'random' else None, batch_size=batch_size)
         if mode == 'learned':
             reference = rows
         methods[name] = {'mpjpe_mm': float(np.mean([r['mpjpe_mm'] for r in rows])),
             'mean_requests': float(np.mean([len(r['selected']) for r in rows])),
             'mean_triangulated_joints': float(np.mean([r['triangulated_joints'] for r in rows]))}
-    return {'scope': 'Same-sequence evaluation; camera transfer does not establish cross-scene generalization',
-        'frames': windows*model.window, 'sources': list(data[0][0].candidates),
-        'initialization': 'One all-source acquisition, excluded from scored frames',
+    return {'scope': 'Frame-aligned past-only evaluation; split identity recorded in experiment/protocol',
+        'frames': len(reference), 'sources': list(data[0][0].candidates),
+        'initialization': 'All sources acquired once; excluded from decision averages',
         'random_seed': 2026, 'methods': methods}
 
 
@@ -48,14 +48,14 @@ def load_transfer(checkpoint, selector, model, current, candidates, sequence, ou
         path = path/'checkpoint.pt'
     trained = json.loads((path.parent/'experiment.json').read_text(encoding='utf-8'))
     for key in ('architecture_version', 'appearance', 'joint_weights', 'scorer',
-                'checkpoint_sha256', 'target_id', 'requester_id', 'refresh_after_s'):
+                'checkpoint_sha256', 'reconstruction_protocol', 'radius_m'):
         if trained.get(key) != current.get(key):
-            raise ValueError(f'Evaluation checkpoint differs in {key}; old selectors cannot be resumed')
+            raise ValueError(f'Evaluation checkpoint differs in {key}; incompatible VSAS run')
     if trained.get('stage') != 'selector':
-        raise ValueError('Transfer requires a trained selector checkpoint')
+        raise ValueError('Evaluation requires a trained VSAS selector')
     state = torch.load(path, map_location=model.device, weights_only=True)
     if state.get('architecture_version') != selector.architecture_version:
-        raise ValueError('Checkpoint does not implement current E/Q self scoring')
+        raise ValueError('Checkpoint does not implement VSAS')
     selector.load_state_dict(state['selector'], strict=True)
     model.adapter.load_state_dict(state['adapter'], strict=True)
     selector.eval().requires_grad_(False)
@@ -64,13 +64,13 @@ def load_transfer(checkpoint, selector, model, current, candidates, sequence, ou
     if output.exists() and any(output.iterdir()):
         raise FileExistsError('Choose a fresh evaluation output')
     output.mkdir(parents=True, exist_ok=True)
-    old = trained['sources']
+    old = sorted({s for d in trained['training_inputs'] for s in d['sources']})
+    train_sequences = {d['sequence'] for d in trained['training_inputs']}
     atomic_json(output/'evaluation_protocol.json', {
-        'checkpoint': str(path), 'checkpoint_sha256': _hash(path),
-        'evaluation_replay_sha256': current['replay_sha256'], 'epoch': state['epoch'],
+        'checkpoint': str(path), 'checkpoint_sha256': _hash(path), 'epoch': state['epoch'],
+        'evaluation_replay_sha256': current['training_inputs'][0]['replay_sha256'],
         'training_sources': old, 'evaluation_sources': list(candidates),
-        'unseen_sources': sorted(set(candidates)-set(old)),
-        'overlapping_sources': sorted(set(candidates)&set(old)),
-        'same_sequence': trained['sequence'] == str(sequence), 'training_performed': False,
-        'initialization': 'All evaluation sources acquired once for every policy',
-        'warning': 'Same-sequence camera transfer, not held-out people or scenes'})
+        'unseen_source_ids': sorted(set(candidates)-set(old)),
+        'same_sequence': str(sequence) in train_sequences, 'training_performed': False,
+        'scope': 'same-sequence camera transfer' if str(sequence) in train_sequences else 'held-out sequence',
+        'initialization': 'All evaluation sources acquired once for each policy'})

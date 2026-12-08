@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import numpy as np
 
@@ -42,6 +42,24 @@ class ReplayProvider:
             raise ValueError('Replay request outside the current target/frame')
         self.requests.append(observer_id)
         return self._frame.packets[observer_id]
+
+
+def align_frame_ids(frames, ids):
+    """Bind explicit raw capture IDs from the preparation manifest, without FPS rounding."""
+    if len(frames) != len(ids) or any(isinstance(f, bool) or not isinstance(f, (int, np.integer))
+            or f < 1 for f in ids) or any(b != a+1 for a, b in zip(ids, ids[1:])):
+        raise ValueError('Raw capture frame IDs must be positive consecutive integers')
+    aligned = []
+    for frame, f in zip(frames, ids):
+        if frame.observation.frame_id not in (None, f):
+            raise ValueError('Observation capture frame differs from preparation manifest')
+        packets = {}
+        for source, packet in frame.packets.items():
+            if packet.frame_id not in (None, f) or packet.timestamp != frame.observation.timestamp:
+                raise ValueError('Current replay requires synchronized source capture frames')
+            packets[source] = replace(packet, frame_id=int(f))
+        aligned.append(replace(frame, observation=replace(frame.observation, frame_id=int(f)), packets=packets))
+    return aligned
 
 
 

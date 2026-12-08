@@ -1,133 +1,128 @@
-"""Exact subset costs under a frozen, shared reconstruction model."""
+"""Pairwise ranking supervision from frozen, past-context counterfactuals."""
+import hashlib
 import json
-import random
+import math
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 from .preparation_cache import atomic_json, atomic_npz
+from .reconstruction import PROTOCOL, ReconstructionHistory
+from .rollout import Rollout
+from .selection import masks_for
 from .triangulation import triangulate_views
 
 
-def masks_for(count):
-    if not 1 <= count <= 8:
-        raise ValueError('Exact training supports 1 to 8 candidates')
-    return np.array([[(mask>>j)&1 for j in range(count)] for mask in range(1<<count)],dtype=bool)
+def ranking_loss(logits, errors_m, tau_m=.01):
+    """Equations 15--17. tau is measured in metres, just like MPJPE labels."""
+    if not math.isfinite(tau_m) or tau_m <= 0:
+        raise ValueError('Ranking temperature tau_m must be positive finite metres')
+    if logits.ndim != 1 or errors_m.shape != logits.shape:
+        raise ValueError('Logits and measured errors must be aligned vectors')
+    if not bool(torch.isfinite(logits).all() and torch.isfinite(errors_m).all()):
+        raise ValueError('Ranking inputs must be finite')
+    a, b = torch.triu_indices(len(logits), len(logits), offset=1, device=logits.device)
+    if not len(a):
+        return logits.sum()*0
+    target = ((errors_m[b]-errors_m[a])/tau_m).sigmoid().detach()
+    return F.binary_cross_entropy_with_logits(logits[a]-logits[b], target)
 
 
-def expected_cost_loss(margins, errors, masks, required, cost, temperature=.0005):
-    legal = masks[:,required].all(-1) if required else torch.ones(len(masks),dtype=torch.bool,device=margins.device)
-    entries = masks[legal].to(margins.dtype)
-    energies = entries @ margins
-    logp = torch.log_softmax(energies,dim=0)
-    p = logp.exp()
-    measured = errors[legal] + cost*entries.sum(-1)
-    # A constant offset improves numerical scale without changing gradients.
-    centered = (measured-measured.min())/.005
-    return (p*centered).sum() + temperature/.005*(p*logp).sum()
+class SubsetTargetCache:
+    """A label is reusable only for an identical acquired reconstruction context."""
+    def __init__(self, directory, adapter_hash, replay_hash, batch_size=16):
+        self.directory = directory/'ranking_targets_v1'
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.contract = {'protocol': PROTOCOL, 'adapter_sha256': adapter_hash,
+                         'replay_sha256': replay_hash, 'version': 1}
+        self.batch_size = batch_size
+        manifest = self.directory/'contract.json'
+        if manifest.exists() and json.loads(manifest.read_text(encoding='utf-8')) != self.contract:
+            raise ValueError('Ranking cache differs from frozen backend or replay')
+        atomic_json(manifest, self.contract)
+        self.geometry = {}
+        self.hits = self.misses = 0
 
-
-@torch.no_grad()
-def build_targets(data, model, directory, stride, adapter_hash, replay_hash):
-    frames, ids, _, _, _, sparse, truth, rotations = data
-    masks = masks_for(len(frames[0].candidates))
-    window = model.window
-    if stride < 1 or window % stride:
-        raise ValueError('Label stride must divide the reconstruction window')
-    count = len(sparse)//window*window
-    contract = json.dumps({'adapter_sha256':adapter_hash, 'replay_sha256':replay_hash,
-                           'sources':list(frames[0].candidates),
-                           'target_id':frames[0].observation.target_id,'stride':stride,
-                           'frames':count,'version':2,'background':'seeded_random_two'},sort_keys=True)
-    cache = directory/'subset_cost_cache'
-    cache.mkdir(exist_ok=True)
-    errors = np.full((count,len(masks)),np.nan,dtype='f4')
-    for start in range(0,count,window):
-        stop = start+window
-        file = cache/f'window_{start//window:04}.npz'
-        if file.exists():
-            with np.load(file,allow_pickle=False) as saved:
-                if str(saved['contract'].item())!=contract:
-                    raise ValueError('Subset costs differ from the frozen model/config')
-                values=saved['errors_m'].copy()
-            if values.shape!=(window//stride,len(masks)) or not np.isfinite(values).all():
-                raise ValueError(f'Invalid subset cost cache: {file}')
-            errors[start:stop:stride]=values
-            continue
-        geometry, states = [], []
-        for index in range(start+1,stop+1):
-            obs = frames[index].observation
-            parts=[]
+    @torch.no_grad()
+    def measure(self, data, history, index, masks):
+        frames, ids, _, _, _, _, truth, rotations = data
+        if index not in self.geometry:
+            points, states = [], []
             for mask in masks:
-                packets=tuple(frames[index].packets[source] for source,take in
-                              zip(frames[index].candidates,mask) if take)
-                views=(obs,*packets)
-                parts.append(triangulate_views(views,truth[index,15],rotations[index],
-                                               [v.confidence for v in views]))
-            geometry.append(np.stack([part[0] for part in parts]))
-            states.append(np.stack([part[1] for part in parts]))
-        geometry,states=np.stack(geometry),np.stack(states)
-        rng=random.Random(2026+start)
-        background=[]
-        for _ in range(window):
-            selected=rng.sample(range(masks.shape[1]),min(2,masks.shape[1]))
-            background.append(sum(1<<j for j in selected))
-        points=geometry[np.arange(window),background]
-        status=states[np.arange(window),background]
-        target=torch.as_tensor(truth[start+1:stop+1],device=model.device)
-        floor=truth[start+1:stop+1,[10,11],2].min()
-        for t in range(0,window,stride):
-            for j in range(len(masks)):
-                changed,changed_states=points.copy(),status.copy()
-                changed[t],changed_states[t]=geometry[t,j],states[t,j]
-                prediction=model.reconstruct(sparse[start:stop],truth[start+1:stop+1,15],
-                    changed,changed_states,(changed_states!=0).any(-1),floor)
-                errors[start+t,j]=torch.linalg.vector_norm(prediction[t]-target[t],dim=-1).mean().item()
-            print(f'Subset costs: raw frame {ids[start+t+1]} | {len(masks)} alternatives | window {start//window+1}/{count//window}',flush=True)
-        measured=errors[start:stop:stride]
-        if not np.isfinite(measured).all():
-            raise FloatingPointError('Nonfinite subset reconstruction costs')
-        atomic_npz(file,errors_m=measured,contract=np.array(contract))
-    sampled=errors[::stride]
-    curve=[]
-    sizes=masks.sum(-1)
-    for size in range(masks.shape[1]+1):
-        costs=sampled[:,sizes==size]
-        curve.append({'requests':size,'best_per_sample_mm':float(costs.min(-1).mean()*1000),
-                      'uniform_subset_mean_mm':float(costs.mean()*1000)})
-    atomic_json(directory/'subset_diagnostic.json',{
-        'scope':'Offline sampled counterfactuals; each tested frame changes inside a fixed random-two background',
-        'samples':len(sampled),'subsets_per_sample':len(masks),'cost_by_count':curve,
-        'warning':'Best per sample uses reference labels. These values describe cached tests, not a deployed policy.'})
-    return errors
+                views = (frames[index].observation, *(frames[index].packets[s]
+                    for s, take in zip(frames[index].candidates, mask) if take))
+                p, s = triangulate_views(views, truth[index, 15], rotations[index],
+                                         [v.confidence for v in views])
+                points.append(p); states.append(s)
+            self.geometry[index] = np.stack(points), np.stack(states)
+        points, states = self.geometry[index]
+        inputs = history.inputs(index, points, states)
+        digest = hashlib.sha256(json.dumps(self.contract, sort_keys=True).encode())
+        for array in (*inputs, truth[index], np.array(history.floor), masks):
+            array = np.ascontiguousarray(array)
+            digest.update(str((array.shape, array.dtype.str)).encode())
+            digest.update(array.tobytes())
+        key = digest.hexdigest()
+        path = self.directory/f'{key}.npz'
+        if path.exists():
+            with np.load(path, allow_pickle=False) as saved:
+                errors = saved['errors_m'].copy()
+                if str(saved['key'].item()) != key:
+                    raise ValueError('Invalid ranking context cache')
+            self.hits += 1
+        else:
+            prediction = history.predict_inputs(inputs)
+            target = torch.as_tensor(truth[index], device=prediction.device)
+            errors = torch.linalg.vector_norm(prediction-target, dim=-1).mean(-1).cpu().numpy()
+            atomic_npz(path, key=np.array(key), errors_m=errors, raw_frame_id=np.array(ids[index]))
+            self.misses += 1
+        if errors.shape != (len(masks),) or not np.isfinite(errors).all():
+            raise ValueError('Invalid measured subset errors')
+        return errors
 
 
-def fit_epoch(data, model, selector, config, targets, optimiser, epoch, cost):
-    from .rollout import Rollout
-
-    frames, _, widths, fixed, raw, _, truth, rotations = data
-    rollout=Rollout(selector,frames,raw,truth[:,15],rotations,widths,fixed,
-                    config,2026+epoch)
-    masks=torch.as_tensor(masks_for(len(frames[0].candidates)),device=model.device)
-    losses=[]
-    for start in range(0,len(targets),model.window):
-        terms=[]
-        for index in range(start+1,start+model.window+1):
-            required=rollout.step(frames[index],index,'sample').required
-            measured=targets[index-1]
-            if np.isfinite(measured).all():
-                errors=torch.as_tensor(measured,device=model.device)
-                forced=[frames[index].candidates.index(source) for source in required]
-                terms.append(expected_cost_loss(rollout.latest_scores-rollout.latest_local_score,
-                                                errors,masks,forced,cost))
-        if terms:
-            loss=torch.stack(terms).mean()
-            if not torch.isfinite(loss):
-                raise FloatingPointError('Nonfinite subset expected loss')
-            optimiser.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(selector.parameters(),1.,error_if_nonfinite=True)
-            optimiser.step()
-            losses.append(loss.item())
-        rollout.detach()
-    return {'subset_loss':float(np.mean(losses)),'optimizer_updates':len(losses)}
+def fit_epoch(data, model, selector, config, cache, optimiser, epoch, *,
+              tau_m=.01, label_stride=8, chunk_size=32, exploration=.2):
+    frames, _, sizes, fixed, requester, _, truth, rotations = data
+    rollout = Rollout(selector, frames, requester, truth[:, 15], rotations, sizes,
+                      fixed, config, 2026+epoch)
+    history = ReconstructionHistory(data, model, cache.batch_size)
+    masks = masks_for(len(frames[0].candidates))
+    losses, terms, regrets, accuracies = [], [], [], []
+    hits_before, misses_before = cache.hits, cache.misses
+    sampled = 0
+    for index in range(1, len(frames)):
+        step = rollout.step(frames[index], index, 'sample', exploration=exploration)
+        # Current external packets are used here ONLY by the offline teacher, after choice.
+        if (index-1) % label_stride == 0:
+            errors = cache.measure(data, history, index, masks)
+            logits = rollout.latest_subsets.logits
+            measured = torch.as_tensor(errors, device=logits.device, dtype=logits.dtype)
+            terms.append(ranking_loss(logits, measured, tau_m))
+            predicted = int(logits.detach().argmax())
+            regrets.append(float((errors[predicted]-errors.min())*1000))
+            a, b = np.triu_indices(len(errors), 1)
+            non_ties = np.abs(errors[a]-errors[b]) > 1e-8
+            if non_ties.any():
+                values = logits.detach().cpu().numpy()
+                accuracies.append(float(((values[a]-values[b])*(errors[b]-errors[a]) > 0)[non_ties].mean()))
+            sampled += 1
+        history.append(index, step.points, step.states)
+        if index % chunk_size == 0 or index == len(frames)-1:
+            if terms:
+                loss = torch.stack(terms).mean()  # mean pairs in frame, then mean sampled frames
+                if not bool(torch.isfinite(loss)):
+                    raise FloatingPointError('Nonfinite pairwise ranking loss')
+                optimiser.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(selector.parameters(), 1., error_if_nonfinite=True)
+                optimiser.step()
+                losses.append(float(loss.detach()))
+                terms = []
+            rollout.detach()  # retain values, truncate gradients across training segments
+    return {'rank_loss': float(np.mean(losses)), 'optimizer_updates': len(losses),
+            'ranking_frames': sampled, 'sampled_context_regret_mm': float(np.mean(regrets)),
+            'pairwise_accuracy': float(np.mean(accuracies)) if accuracies else None,
+            'exploration_probability': exploration, 'label_cache_hits': cache.hits-hits_before,
+            'label_cache_misses': cache.misses-misses_before}

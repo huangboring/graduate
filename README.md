@@ -1,61 +1,78 @@
-# 依本機需求選擇外部視角
+# VSAS：依本機觀測選擇外部視角組合
 
-目前唯一訓練主線為 **current_e_shared_head_v2**。本機 O₀ 處理目標 T 的影像，依本機 E／Q 與逐來源記憶選擇外部視角 O′。這是離線 EgoHumans 回放實驗；網路傳輸應用程式是情境假設，尚未實作通訊系統。
+目前主線為 `vsas_frame_subset_v1`，對應第三章定稿。每幀先評估候選組合，再取得最高分組合的當幀來源資料；本機固定參與。沒有逐來源門檻、強制重訪、請求成本或 DINO/CNN 評分分支。
 
-## 開始訓練
-
-在遠端 PowerShell 執行：
+## 遠端開始訓練
 
 ```powershell
 Set-Location D:\Ray\graduate
 git pull --ff-only
 if ($LASTEXITCODE -ne 0) { throw 'Git 更新失敗' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\train_current_remote.ps1 -Epochs 100
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\train_current_remote.ps1 -Epochs 100 -Video
 ```
 
-腳本依序訓練幾何 Exo 適配層 16 epochs、MLP 評分器 100 epochs、Attention 對照 100 epochs；共用同一凍結適配層及子集標籤。以 cam01/02 訓練，cam03/04 做固定權重相機替換；aria03/04 共同保留。若先只訓練，加入 `-SkipTransfer`。需要動畫時加入 `-Video`。可用 `-Python` 指定 Python、`-Root` 指定新的輸出位置，`-Epochs 50` 改跑 50 epochs。
+先自動檢查實際模型、相機資料及批次重建介面，再訓練既有幾何殘差適配層 16 epochs，最後固定重建端並訓練 VSAS 100 epochs。此命令不再各跑一個 MLP／self-attention 舊版。預設輸出 `runs/tagging001_vsas_v1`，不覆寫舊實驗。中斷後重跑同一命令續訓。
 
-預設輸出 `runs/tagging001_current_e_v2`，不覆寫舊結果。中斷後重跑相同命令會續訓；架構、資料及重要設定不相符時會停止。舊選擇器不能直接續訓。`-From 舊適配層路徑` 僅明確重用通過資料、相機集合及 ViTPose 權重檢查的適配層，不會載入舊評分器。
+沿用現有 prepared 資料及模型環境。`-From 路徑` 可明確指定相容的既有適配層；不載入舊選擇器。適配層使用原版 40→512 投影加上既有 52→512 幾何殘差，不是官方原版重現；VSAS 訓練時全部凍結。沒有可直接宣稱達到 50 mm 的保證。
 
-前提：既有準備資料 `data/prepared/tagging001_triangulated_annotated`、EgoHumans 原始資料、`external/EgoExoMoCap` 的指定權重、授權 SMPL-H 和 GPU 環境已就緒。上游版本記錄於 `configs/upstream.lock.json`。若缺 cam03/04，使用 `-SkipTransfer` 或先準備相應來源。
+預設 `-LabelStride 8` 表示每隔八個決策幀計算完整組合的排序監督，其餘幀仍逐幀選擇及更新來源。`-LabelStride 1` 每幀計算監督，耗時較高。`-TauMm 10` 為排序目標的預設平滑尺度，`-BatchSize 16` 為教師重建的候選批次大小；顯存不足可用 `-BatchSize 4`。這些是可調的實作超參數，不是已驗證的最佳設定。
+
+## 驗證集與泛化
+
+只給一個序列時，輸出明確標示 IN-SAMPLE，不宣稱已完成泛化評估。要依驗證 MPJPE 選模，填寫 `configs/splits.example.json` 中的真實路徑，再執行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\train_current_remote.ps1 -Epochs 100 -Video -SplitConfig configs/my_splits.json
+```
+
+train、validation、test 必須按完整序列分開。同一原始序列不能跨集合，即使更換人物或相機亦會拒絕。每個項目可另指定 `sources`；候選數不同仍共用模型參數。預設每五 epochs 驗證，並在第一／最後 epoch 驗證；`best.pt` 取驗證 MPJPE 最低的權重，`checkpoint.pt` 保留最新續訓狀態。test 僅在訓練完成且選模後評估。缺少驗證資料時，評估最後 epoch，不拿測試結果選權重。
+
+需要原有 cam01/02→cam03/04 相機替換比較，可額外加 `-Transfer`。這是同序列換相機，不等於跨人物／場景泛化；不影響模型選取。
 
 ## 看結果
 
-- `comparison.png`、`comparison.csv`：MLP／Attention 學習曲線及相機替換比較。
-- `mlp/metrics.json`、`attention/metrics.json`：Learned、Local only、All sources、Random matched count，使用同一適配層。
-- `mlp/round_trace.json`：逐幀評分、選擇、重訪、評分前資料年齡與實際更新來源。
-- `mlp/predictions.npz`：預測、GT、原始幀號、關節幾何狀態。
-- `mlp/epoch_0050`、`epoch_0100`：固定 epoch 權重與評估；`transfer34/camera_transfer.json` 為固定權重相機替換。
-- 加 `-Video` 會輸出 `mlp/multiview_selection.mp4` 和 `attention/multiview_selection.mp4`：多視角選中變亮、未選變暗，並列預測與 GT。
+預設根目錄為 `runs/tagging001_vsas_v1`：
 
-## 目前架構
+- `comparison.png`：訓練／驗證 MPJPE、平均請求數、排序損失。
+- `vsas/metrics.json`：Learned、Local only、All sources、Random matched count；同一重建端及逐幀重建流程。
+- `vsas/frame_trace.json`：選擇前幀齡、所有候選分數、選中組合、實際更新來源、更新後最後幀號。
+- `vsas/candidate_subsets.json`：分數陣列對應的來源子集及固定排列順序。
+- `vsas/predictions.npz`：預測、GT、原始幀號及關節幾何狀態，保留尾端不足 96 幀的資料。
+- `vsas/multiview_selection.mp4`：加 `-Video` 產生。選中視角亮起、未選暗化，顯示有效關節；3D 預測與 GT 疊圖比較。
+- `vsas/validation_metrics.json`、`vsas/test_metrics.json`：提供相應完整序列切分時產生。
+- `vsas/evaluated_checkpoint.json`：最終結果使用哪份權重，避免混淆最後 epoch 與最佳驗證權重。
+- `vsas/epoch_0050`、`epoch_0100`：固定 epoch 權重與指標；加 `-Transfer` 時包含 `transfer34/camera_transfer.json`。
 
-1. 初始化取得全部來源一次，不計入逐幀平均請求數。
-2. 本機特徵 71 維 → MLP → E64；最近最多 4 筆本機觀測經 GRU → Q64。本機 GRU 每輪重新計算此視窗，來源 GRU 則保存各來源狀態。
-3. 從狀態字典讀 H64、最後已取得相機資訊及拍攝時間。G9 與 `log1p(age)` 和 H 串接，Linear74→64＋LayerNorm 得 Z。
-4. 同一評分頭處理 `[Q,LN(E)]` 與 `[Q,Z]`，得到本機及來源分數。Attention 是明確選擇的對照版本，在相同 `[E,Z…]` 內容上加 self-attention，仍共用 Q 和評分頭。
-5. 取得所有分數高於本機的來源，再加必要重訪。無 Top-k 上限；超過 1 秒的來源依最早到期順序每輪強制取 1 個，不重複入列。
-6. 選擇鎖定後才讀當前來源封包。姿態特徵 41 維 → MLP → 來源 GRU，僅更新選中的 H、拍攝時間和相機資訊。本輪更新供下一輪評分；未取得新觀測者保持原值。
-7. 當前本機與實際取得的來源做信心加權幾何三角化；不足兩條有效射線時使用單視角近似回退。Exo embedding 產生單一 512 維 Exo token，接既有 Ego token 及凍結的空間／時間 Transformer。
+MPJPE 為毫米。排序分數用於同幀候選比較，不是成功機率或毫米預測。請求數下降不等於已測得端到端計算量下降。第一幀全來源初始化不計入逐幀平均請求數。
 
-目前選擇器沒有 CNN／DINO 外觀輸入，也不使用額外 DINO ScoreNet 產生三角化權重。ViTPose 的關節信心直接作為幾何權重。DINO 仍可能用於資料準備的身份追蹤，以及明確標示的原版融合比較；不進入目前選擇器。
+## 實作流程
 
-## 訓練與比較的解讀
+1. 從準備檔的原始幀號建立明確 frame_id，模型不以秒數、FPS 四捨五入或回合數代替幀號。
+2. 本機 71 維 → MLP → E64；最近四筆 E 從零記憶重新通過 GRU → Q64。保留五筆原始觀測，讓視窗第一筆仍能取得真正前一幀的位置差。
+3. 來源 41 維 → 來源 MLP → 按 ID 更新來源 GRU。D 僅記錄 Q64 與最後取得幀號；相機資訊在另一份資料紀錄中，隨新影像更新。
+4. G9 包含兩個世界位置／Radius、扇形交疊率、完整光軸內積、扇形可計算值。扇形由完整整流影像左右邊界中點射線投影至水平面建立。全部來源一律用最近已取得相機資訊。
+5. `[Q_source64,G9,frame_age1]` → Linear74→64 得 Z，不額外加入來源 LayerNorm。
+6. VSAS 以本機 E 產生 Query，以 E 和來源 Z 產生 Key/Value。四頭×16 維；共用投影／相似度，按候選遮罩 Softmax、加總、輸出投影、Add+Norm、FFN、Add+Norm。H 與本機 Q 串接後經 MLP 得 raw logit，Sigmoid 得顯示分數。
+7. 所有 2^N 子集包含空集合；以原始分數 argmax 取得最高分組合，避免 Sigmoid 飽和造成假同分。原始分數確實同分時取固定二進位排列第一組。最多支援八個外部來源，沒有選取數量 Top-k 上限；來源數增加仍有指數級子集成本。
+8. 選擇鎖定後讀取所選當幀封包，再更新對應來源；已取回卻無目標的影像亦更新為觀測不可用。未取回者保留 Q 與最後幀號。新記憶供下一幀評分。
+9. 當幀本機與已取回來源以 ViTPose 信心做加權三角化，單視角／幾何檢查失敗沿用既有射線近似回退，產生單一 Exo token 接 EgoExoMoCap。
 
-第一階段只學 52→512 幾何殘差適配層，原版40→512投影及重建模型凍結。第二階段凍結適配層，以離線子集誤差＋每次請求成本＋熵項訓練評分器；不是新增一個加權信心網路。子集標籤每隔8幀計算，在固定隨機雙來源背景中只替換被測幀，並非整個96幀視窗所有組合的最優解。
+詳細欄位、排序公式、教師歷史與測試範圍見 [目前流程](docs/current_method.md) 和 [符號對照](docs/notation.json)。
 
-結果是同序列內評估；換相機不等於換人物或場景。目標的頭／腕追蹤由資料集 SMPL FK 取得，地板高度來自參考姿態，因此不能直接和論文50 mm測試成績比較。請求數減少也不能直接宣稱端到端 FLOPs 或時間下降，需另行量測。
+## 訓練監督與資料限制
 
-需要原版融合對照時，在已訓練的主線命令加入 `--resume --compare-original`，保留同一 `--adapter-from`、來源集合及其他設定。該對照沿用 DINOv2 描述子，輸出明確標示替換，不能視為官方完整重現。
+每個候選組合共享先前實際取得的重建資料，只改本幀來源。重建使用最近 96 幀的過去視窗，取最後輸出；開頭不足長度時以第一幀初始化幾何及第一筆可用追蹤輸入補齊。沒有用到未來影像。這與舊版不重疊 96 幀的整段輸出不同，因此新舊 MPJPE 不應直接歸因於選擇器變好／變差。
 
-## 檔案與驗證
+標籤快取同時辨識凍結適配層、資料、完整實際歷史、相機幾何與當幀真值，歷史改變就重算。訓練以所有不同候選配對的 soft BCE 排序損失更新 MLP、GRU 與 VSAS；沒有請求成本／熵正則。預設只在訓練資料使用 0.30→0.05 的隨機組合探索（50 epochs 衰減）產生不同取得歷程，推論與評估均為純 argmax。
 
-`selector.py` 是網路；`state_bank.py` 是來源字典；`selection.py` 是選擇／重訪規則；`rollout.py` 是回合時序；`fit_triangulated.py` 是訓練入口；`subset_training.py` 是離線子集標籤與損失；`triangulation.py` 和 `single_exo.py` 是幾何及重建串接。資料準備與原始影像追蹤工具保留，早期 local-aux、獨立評分頭、CNN 選擇器及 Top-k 訓練分支已移除，歷史可由 Git 取得。舊準備檔中的 `local_aux_*` 字串是相容格式標籤，不會啟用已刪除的舊後端。
+本專案仍是離線 EgoHumans 回放。二維姿態由主機使用共用 ViTPose 預算並保留於私有回放資料；決策完成前不能讀取當幀來源的預算結果。未實作真實網路傳照片的應用程式。目標追蹤由 SMPL FK 合成，地板高度取初始化參考姿態；這些不是 VSAS 輸入，但影響重建評估，仍須在論文實驗設定揭露。資料準備中的 DINO 可能用於身分追蹤／原版融合對照，不輸入 VSAS。
+
+## 驗證
 
 ```powershell
 python -m unittest discover -s tests -q
-python -m observer_selection --help
 python -m observer_selection.fit_triangulated --help
+python -m observer_selection --help
 ```
 
-本機驗證涵蓋因果時序、按ID更新、整批失敗不部分寫入、E/Q共用評分、MLP／Attention排列等變、訓練／續訓／相機替換、原版融合介面與動畫。CPU 測試通過不等於已完成遠端 GPU 訓練，也不保證特定 MPJPE。觀測與封包契約見 [目前流程](docs/current_method.md)，原始資料準備見 [資料準備](docs/egohumans_preparation.md)。
+CPU 測試包含批次遮罩與逐組計算等價、來源排列、遮罩排除來源不影響分數、幀號差、四幀邊界、原子更新、當幀來源資訊隔離、因果重建、標籤快取、排序損失、實際上游 Transformer 的批次介面、訓練／續訓／凍結／相機替換／驗證選模與影片輸出。這些不代表已完成遠端 GPU 訓練或已達特定精度。

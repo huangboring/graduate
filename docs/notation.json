@@ -1,24 +1,88 @@
 {
-  "architecture_version": "current_e_shared_head_v2",
-  "T": "Single target person, not requester O0",
-  "O0": "Requester and reconstruction executor",
-  "O'_i": "External observer, addressed by source ID",
-  "I_0,k / I'_i,k": "Local image / acquired source image",
-  "U_i,k": {"code": "view.xy", "shape": [13, 2]},
-  "C_i,k": {"code": "view.confidence", "shape": [13]},
-  "K_i": {"code": "intrinsics", "shape": [3, 3]},
-  "T_i,k": {"code": "camera_to_world", "shape": [4, 4]},
-  "X_0,k": {"code": "compact_demand_features", "shape": [71]},
-  "X'_i,k": {"code": "compact_packet_features", "shape": [41]},
-  "E_k": {"code": "LocalEncoding.current", "shape": [64]},
-  "E'_i,k": {"code": "ViewSelector.source_encoder output", "shape": [64]},
-  "Q_k": {"code": "LocalEncoding.context", "shape": [64]},
-  "H_i,k": {"code": "SourceState.hidden before acquisition", "shape": [64]},
-  "B_k": {"code": "SourceStateBank.records", "type": "dict[source_id, SourceState]"},
-  "A_i,k": {"code": "now - SourceState.observed_at", "unit": "seconds"},
-  "G_i,k": {"code": "geometry_features", "shape": [9]},
-  "Z_i,k": {"code": "content_norm(source_projection([H,G,log1p(A)]))", "shape": [64]},
-  "s_0,k / s_i,k": {"code": "ViewSelector.score_candidates", "type": "real scores"},
-  "S_k": {"code": "StepResult.selected", "type": "source IDs"},
-  "round_order": ["local E/Q", "read existing bank", "score", "select", "acquire", "update selected bank entries", "triangulate current views", "reconstruct", "next round"]
+  "architecture_version": "vsas_frame_subset_v1",
+  "T": "single target person",
+  "O0": "host observer",
+  "O'_j": "external observer indexed by source ID",
+  "I_j,f": "capture-frame image, local j=0; source j>=1",
+  "f": "raw capture frame_id; no seconds in model features",
+  "U_j,f": {
+    "code": "view.xy",
+    "shape": [
+      13,
+      2
+    ]
+  },
+  "W_j,f": {
+    "code": "view.confidence",
+    "shape": [
+      13
+    ]
+  },
+  "B_j,f": "target bounding box",
+  "K_j": {
+    "code": "intrinsics",
+    "shape": [
+      3,
+      3
+    ]
+  },
+  "M_j,f": {
+    "code": "camera_to_world",
+    "shape": [
+      4,
+      4
+    ]
+  },
+  "X_0,f": {
+    "code": "compact_demand_features",
+    "shape": [
+      71
+    ]
+  },
+  "X_j,f": {
+    "code": "compact_packet_features",
+    "shape": [
+      41
+    ]
+  },
+  "E_0,f": "LocalEncoding.current:64",
+  "Q_0,f": "LocalEncoding.context:64; four-frame GRU, zero initialization",
+  "Q_j,f": "SourceState.memory:64; persistent source GRU",
+  "f_j_last": "SourceState.last_frame",
+  "D_f": {
+    "code": "SourceStateBank.records",
+    "type": "dict[source_id,SourceState(memory,last_frame)]"
+  },
+  "camera_metadata": "SourceStateBank.cameras; separate from D, updates only upon acquisition",
+  "G_j,f": {
+    "code": "camera_geometry",
+    "shape": [
+      9
+    ],
+    "fields": [
+      "local_world_position/Radius:3",
+      "source_last_world_position/Radius:3",
+      "overlap",
+      "axis_dot",
+      "sector_computable"
+    ]
+  },
+  "Z_j,f": "Linear74->64([Q_j,f,G_j,f,f-f_j_last])",
+  "C_i": "external source subset; local always included",
+  "H_f(C)": "64D subset attention output after residual/normalization/FFN",
+  "V_f_raw(C)": "SubsetScores.logits; used by argmax and pairwise BCEWithLogits",
+  "V_f(C)": "SubsetScores.scores=sigmoid(logits); one per subset",
+  "S_f": "argmax subset; IDs used to request images",
+  "p_f(C_a,C_b)": "soft target from measured error difference/tau",
+  "p_hat_f(C_a,C_b)": "predicted preference sigmoid(raw_a-raw_b)",
+  "frame_order": [
+    "local E/Q",
+    "read D and last acquired cameras",
+    "G/Z",
+    "score subsets",
+    "argmax",
+    "acquire selected",
+    "update selected D/cameras for f+1",
+    "reconstruct current frame"
+  ]
 }

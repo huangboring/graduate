@@ -64,12 +64,20 @@ class SingleExo:
         return sparse, joints, rotations[:, head]
 
     def reconstruct(self, sparse, head, points, state, valid, floor):
+        return self.reconstruct_batch(np.asarray(sparse)[None], np.asarray(head)[None],
+            np.asarray(points)[None], np.asarray(state)[None], np.asarray(valid)[None], floor)[0]
+
+    def reconstruct_batch(self, sparse, head, points, state, valid, floor):
+        """B independent windows; each candidate changes only its current geometry."""
         f = self.net.fusion
-        x = torch.as_tensor(sparse, device=self.device).unsqueeze(0).clone()
+        x = torch.as_tensor(sparse, device=self.device).clone()
+        batch = x.shape[0]
+        if x.shape[1:] != (self.window, 54):
+            raise ValueError('Expected batched tracking [B,window,54]')
         x[..., [38,41,44]] -= float(floor)
-        points = torch.as_tensor(points, device=self.device).reshape(1, self.window, 39)
-        tri = torch.as_tensor(state==2, device=self.device).reshape(1, self.window, 13)
-        valid = torch.as_tensor(valid, device=self.device).reshape(1, self.window, 1)
+        points = torch.as_tensor(points, device=self.device).reshape(batch, self.window, 39)
+        tri = torch.as_tensor(state==2, device=self.device).reshape(batch, self.window, 13)
+        valid = torch.as_tensor(valid, device=self.device).reshape(batch, self.window, 1)
         head = torch.as_tensor(head, device=self.device)
         with torch.no_grad():
             ego = self.net.egonet({'sparse_input':x})
@@ -77,18 +85,17 @@ class SingleExo:
             if f.use_egonet:
                 pos = self.fk(body_model=self.body, global_orientation=ego['root_orient'],
                               joint_rotation=ego['pose_body'], betas=None)
-                ego_token = ego_token + f.egonet_token_embed(pos.reshape(1,self.window,66))
+                ego_token = ego_token + f.egonet_token_embed(pos.reshape(batch,self.window,66))
         exo_token = f.exo_token_embed(torch.cat((points, valid.to(points.dtype)), dim=-1))
-        tri_points = points.reshape(1,self.window,13,3) * tri.unsqueeze(-1)
+        tri_points = points.reshape(batch,self.window,13,3) * tri.unsqueeze(-1)
         exo_token = exo_token + self.adapter(torch.cat((tri_points.flatten(-2), tri.to(points.dtype)), dim=-1))
-        tokens = torch.stack((ego_token, exo_token), dim=2).reshape(self.window,2,512)
-        spatial = f.spatial_encoder(tokens)[:,0].unsqueeze(0)
+        tokens = torch.stack((ego_token, exo_token), dim=2).reshape(batch*self.window,2,512)
+        spatial = f.spatial_encoder(tokens)[:,0].reshape(batch,self.window,512)
         temporal = f.temporal_encoder(spatial + f.temporal_pe[:self.window].unsqueeze(0))
         root = self.sixd2aa(f.global_orientation_decoder(temporal).reshape(-1,6))
-        body = self.sixd2aa(f.joint_rotation_decoder(temporal).reshape(-1,6)).reshape(self.window,63)
-        joints = self.body(root_orient=root, pose_body=body).Jtr[:,:22]
-        return joints - joints[:,15:16] + head[:,None]
-
+        body = self.sixd2aa(f.joint_rotation_decoder(temporal).reshape(-1,6)).reshape(batch*self.window,63)
+        joints = self.body(root_orient=root, pose_body=body).Jtr[:,:22].reshape(batch,self.window,22,3)
+        return joints - joints[:,:,15:16] + head[:,:,None]
 
     @torch.no_grad()
     def reconstruct_original(self, sparse, head, rotations, views, floor):

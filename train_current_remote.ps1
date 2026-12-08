@@ -3,16 +3,21 @@ param(
     [string]$Sequence = 'data/EgoHumans/01_tagging/001_tagging',
     [string]$Prepared = 'data/prepared/tagging001_triangulated_annotated',
     [string]$TestPrepared = 'data/prepared/tagging001_transfer_34',
-    [string]$Root = 'runs/tagging001_current_e_v2',
+    [string]$Root = 'runs/tagging001_vsas_v1',
     [string]$From = '',
+    [string]$SplitConfig = '',
     [string]$ModelCache = 'data/prepared/tagging001_v2/model_cache',
+    [string[]]$TrainSources = @('aria03','aria04','cam01','cam02'),
     [ValidateRange(1,10000)][int]$Epochs = 100,
     [ValidateRange(1,10000)][int]$AdapterEpochs = 16,
-    [ValidateRange(0,1)][double]$Cost = 0.002,
+    [ValidateRange(1,10000)][int]$LabelStride = 8,
+    [ValidateRange(1,256)][int]$BatchSize = 16,
+    [ValidateRange(0.001,100000)][double]$TauMm = 10,
+    [switch]$Transfer,
     [switch]$SkipTransfer,
     [switch]$Video
 )
-$ErrorActionPreference='Stop'
+$ErrorActionPreference = 'Stop'
 function Invoke-Python {
     & $Python @args
     if ($LASTEXITCODE -ne 0) { throw "Python exited with status $LASTEXITCODE" }
@@ -20,54 +25,51 @@ function Invoke-Python {
 Push-Location $PSScriptRoot
 try {
     if (!(Test-Path -LiteralPath $Python)) { throw "Python missing: $Python" }
-    if (!(Test-Path -LiteralPath (Join-Path $Prepared 'manifest.json'))) { throw "Prepared input missing: $Prepared" }
-    $common=@('-m','observer_selection.fit_triangulated','--sequence',$Sequence,'--device','cuda')
-    $trainSources=@('aria03','aria04','cam01','cam02')
-    $testSources=@('aria03','aria04','cam03','cam04')
-    if (!$SkipTransfer) {
-        foreach ($camera in @('cam03','cam04')) {
-            if (!(Test-Path -LiteralPath (Join-Path $Sequence "exo/$camera"))) { throw "Camera missing: $camera; use -SkipTransfer for training only" }
-        }
+    if ($SplitConfig -and !(Test-Path -LiteralPath $SplitConfig)) { throw "Split config missing: $SplitConfig" }
+    if (!$SplitConfig -and !(Test-Path -LiteralPath (Join-Path $Prepared 'manifest.json'))) {
+        throw "Prepared input missing: $Prepared"
     }
-    $base=if ($From) {$From} else {Join-Path $Root 'adapter_train12'}
+    $tauText = $TauMm.ToString('R',[System.Globalization.CultureInfo]::InvariantCulture)
+    $common = @('-m','observer_selection.fit_triangulated','--sequence',$Sequence,
+        '--prepared',$Prepared,'--device','cuda','--batch-size',"$BatchSize",'--tau-mm',$tauText)
+    if ($SplitConfig) { $common += @('--split-config',$SplitConfig) }
+    $common += @('--sources') + $TrainSources
+    # No run files are written by preflight. Fail here on model/dependency/calibration errors.
+    $probe = $common + @('--stage','adapter','--output',$Root,'--check-only','--no-video')
+    Invoke-Python @probe
+    $base = if ($From) { $From } else { Join-Path $Root 'adapter' }
     if (!$From) {
-        $fit=$common+@('--stage','adapter','--prepared',$Prepared,'--output',$base,
-                       '--epochs',"$AdapterEpochs",'--no-video','--sources')+$trainSources
-        if (Test-Path -LiteralPath (Join-Path $base 'experiment.json')) { $fit+='--resume' }
+        $fit = $common + @('--stage','adapter','--output',$base,'--epochs',"$AdapterEpochs",'--no-video')
+        if (Test-Path -LiteralPath (Join-Path $base 'experiment.json')) { $fit += '--resume' }
         Invoke-Python @fit
+        if (Test-Path -LiteralPath (Join-Path $base 'best.pt')) { $base = Join-Path $base 'best.pt' }
     }
-    $costText=$Cost.ToString('R',[System.Globalization.CultureInfo]::InvariantCulture)
-    foreach ($scorer in @('mlp','attention')) {
-        $run=Join-Path $Root $scorer
-        $fit=$common+@('--stage','selector','--prepared',$Prepared,'--output',$run,
-            '--adapter-from',$base,'--scorer',$scorer,'--cost',$costText,
-            '--epochs',"$Epochs",'--save-every','25','--sources')+$trainSources
-        if (!$Video) { $fit+='--no-video' }
-        if ($scorer -eq 'attention') { $fit+=@('--target-cache-from',(Join-Path $Root 'mlp')) }
-        if (Test-Path -LiteralPath (Join-Path $run 'experiment.json')) { $fit+='--resume' }
-        Invoke-Python @fit
-    }
-    if (!$SkipTransfer) {
+    $run = Join-Path $Root 'vsas'
+    $fit = $common + @('--stage','selector','--output',$run,'--adapter-from',$base,
+        '--epochs',"$Epochs",'--save-every','25','--label-stride',"$LabelStride")
+    if (!$Video) { $fit += '--no-video' }
+    if (Test-Path -LiteralPath (Join-Path $run 'experiment.json')) { $fit += '--resume' }
+    Invoke-Python @fit
+    if ($Transfer -and !$SkipTransfer) {
+        $testSources = @('aria03','aria04','cam03','cam04')
         if (!(Test-Path -LiteralPath (Join-Path $TestPrepared 'preparation_complete.json'))) {
-            $prep=@('-m','observer_selection','prepare-raw','--sequence',$Sequence,'--output',$TestPrepared,
-                '--target','aria01','--requester','aria02','--device','cuda','--annotation-boxes','--sources')+$testSources
-            if (Test-Path -LiteralPath $ModelCache) { $prep+=@('--model-cache',$ModelCache) }
-            if (Test-Path -LiteralPath (Join-Path $TestPrepared 'preparation_run.json')) { $prep+='--resume' }
+            $prep = @('-m','observer_selection','prepare-raw','--sequence',$Sequence,'--output',$TestPrepared,
+                '--target','aria01','--requester','aria02','--device','cuda','--annotation-boxes','--sources') + $testSources
+            if (Test-Path -LiteralPath $ModelCache) { $prep += @('--model-cache',$ModelCache) }
+            if (Test-Path -LiteralPath (Join-Path $TestPrepared 'preparation_run.json')) { $prep += '--resume' }
             Invoke-Python @prep
         }
-        $milestones=@(@(50,100) | Where-Object {$_ -le $Epochs}) + @($Epochs) | Sort-Object -Unique
-        foreach ($scorer in @('mlp','attention')) {
-            foreach ($epoch in $milestones) {
-                $milestone=Join-Path (Join-Path $Root $scorer) ('epoch_{0:d4}' -f $epoch)
-                $out=Join-Path $milestone 'transfer34'
-                if (Test-Path -LiteralPath (Join-Path $out 'camera_transfer.json')) { continue }
-                $evaluation=$common+@('--prepared',$TestPrepared,'--output',$out,'--scorer',$scorer,
-                    '--evaluate-from',$milestone,'--no-video','--sources')+$testSources
-                Invoke-Python @evaluation
-            }
+        $milestones = @(@(50,100) | Where-Object {$_ -le $Epochs}) + @($Epochs) | Sort-Object -Unique
+        foreach ($epoch in $milestones) {
+            $milestone = Join-Path $run ('epoch_{0:d4}' -f $epoch)
+            $out = Join-Path $milestone 'transfer34'
+            if (Test-Path -LiteralPath (Join-Path $out 'camera_transfer.json')) { continue }
+            Invoke-Python -m observer_selection.fit_triangulated --prepared $TestPrepared --sequence $Sequence `
+                --output $out --device cuda --evaluate-from $milestone --no-video --batch-size $BatchSize `
+                --sources @testSources
         }
     }
     Invoke-Python -m observer_selection.scorer_report --root $Root
-    Write-Host "Results: $Root/comparison.png ; $Root/mlp/metrics.json ; $Root/attention/metrics.json"
+    Write-Host "Results: $Root/comparison.png ; $run/metrics.json ; $run/predictions.npz"
 }
 finally { Pop-Location }

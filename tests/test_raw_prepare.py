@@ -209,8 +209,10 @@ class RawGeometryTests(unittest.TestCase):
                 packet=mixed_frames[1].packets['cam01']
                 self.assertTrue(packet.valid.all())
                 from observer_selection.triangulation import _camera, camera_geometry, triangulate_views
-                geo=camera_geometry(_camera(local),_camera(packet),0.,True,local.timestamp,1408,640)
-                self.assertTrue(geo.valid[3])
+                geo=camera_geometry(_camera(local),_camera(packet),(1408,1408),(640,480))
+                self.assertEqual(geo.shape,(9,))
+                self.assertTrue(np.isfinite(geo).all())
+                self.assertLessEqual(abs(geo[7]),1.)
                 values,states=triangulate_views((local,packet),np.array([0.,0.,4.]),np.eye(3),
                                                [local.confidence,packet.confidence])
                 self.assertEqual(values.shape,(13,3))

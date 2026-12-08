@@ -52,11 +52,11 @@ class TriangulatedPipelineTest(unittest.TestCase):
         fusion.requires_grad_(False).eval()
         runner=SingleExo.__new__(SingleExo)
         runner.net=SimpleNamespace(fusion=fusion,egonet=lambda batch:{
-            'root_orient':torch.zeros(1,3,6),'pose_body':torch.zeros(1,3,126)})
-        runner.fk=lambda **kw:torch.zeros(1,3,22,3)
+            'root_orient':torch.zeros(len(batch['sparse_input']),3,6),'pose_body':torch.zeros(len(batch['sparse_input']),3,126)})
+        runner.fk=lambda **kw:torch.zeros(len(kw['global_orientation']),3,22,3)
         runner.sixd2aa=lambda x:x[:,:3]
         runner.body=lambda root_orient,pose_body:SimpleNamespace(
-            Jtr=torch.cat((root_orient[:,None],pose_body.reshape(3,21,3)),dim=1))
+            Jtr=torch.cat((root_orient[:,None],pose_body.reshape(-1,21,3)),dim=1))
         runner.device,runner.window='cpu',3
         runner.adapter=torch.nn.Linear(52,512,bias=False)
         result=runner.reconstruct(np.zeros((3,54),'f4'),np.zeros((3,3),'f4'),
@@ -64,6 +64,15 @@ class TriangulatedPipelineTest(unittest.TestCase):
         self.assertEqual(tuple(result.shape),(3,22,3))
         result.square().mean().backward()
         self.assertGreater(float(runner.adapter.weight.grad.abs().sum()),0.)
+        # The real upstream Transformer must keep independent alternatives independent.
+        sparse=np.zeros((2,3,54),'f4');head=np.zeros((2,3,3),'f4')
+        points=np.stack((np.ones((3,13,3),'f4'),np.full((3,13,3),2.,'f4')))
+        states=np.full((2,3,13),2);valid=np.ones((2,3),bool)
+        batch=runner.reconstruct_batch(sparse,head,points,states,valid,0.)
+        singles=torch.stack([runner.reconstruct(a,b,c,d,e,0.) for a,b,c,d,e in
+                             zip(sparse,head,points,states,valid)])
+        torch.testing.assert_close(batch,singles,atol=1e-5,rtol=1e-5)
+
 
     def test_original_comparison_sends_separate_tokens_and_validity_to_official_net(self):
         from dataclasses import replace
@@ -96,25 +105,6 @@ class TriangulatedPipelineTest(unittest.TestCase):
         self.assertEqual(result.shape,(2,22,3))
 
 
-
-
-    def test_subset_cost_learns_to_drop_redundant_source(self):
-        from observer_selection.subset_training import masks_for, expected_cost_loss
-        masks=torch.as_tensor(masks_for(2))
-        errors=torch.tensor([.100,.070,.072,.071])
-        margins=torch.zeros(2,requires_grad=True)
-        optimiser=torch.optim.Adam([margins],lr=.1)
-        for _ in range(150):
-            loss=expected_cost_loss(margins,errors,masks,[],.002)
-            optimiser.zero_grad()
-            loss.backward()
-            optimiser.step()
-        self.assertGreater(float(margins[0].detach()),0.)
-        self.assertLess(float(margins[1].detach()),0.)
-        mandatory=torch.zeros(2,requires_grad=True)
-        expected_cost_loss(mandatory,errors,masks,[1],.002).backward()
-        self.assertAlmostEqual(float(mandatory.grad[1]),0.,places=6)
-        self.assertTrue(torch.isfinite(mandatory.grad).all())
 
 
     def test_multiview_animation_and_figures(self):

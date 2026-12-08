@@ -84,7 +84,7 @@ def _tile(cv2, canvas, image, x, y, width, height, title, bright, joints=None):
     cv2.putText(canvas,title,(x+8,y+19),cv2.FONT_HERSHEY_SIMPLEX,.45,color,1,cv2.LINE_AA)
 
 
-def _skeleton(cv2, joints):
+def _skeleton(cv2, joints, reference=None):
     image = np.full((350,740,3), (31,26,23),dtype='u1')
     if joints is None:
         cv2.putText(image,'Initialization | reconstruction starts at frame 2',(70,180),
@@ -111,17 +111,23 @@ def _skeleton(cv2, joints):
                         ((offset,-1.2,foot),(offset,1.2,foot))):
             endpoints,_ = project(np.asarray(segment))
             cv2.line(image,tuple(endpoints[0]),tuple(endpoints[1]),(65,56,50),1,cv2.LINE_AA)
-    coords,depth = project(relative)
-    for joint in np.argsort(-depth):
-        parent = parents[joint]
-        if parent>=0:
-            cv2.line(image,tuple(coords[joint]),tuple(coords[parent]),(247,196,102),3,cv2.LINE_AA)
-        cv2.circle(image,tuple(coords[joint]),4,(248,224,169),-1,cv2.LINE_AA)
+    def draw(body, color, thickness):
+        coords, depth = project(body)
+        for joint in np.argsort(-depth):
+            parent = parents[joint]
+            if parent >= 0:
+                cv2.line(image, tuple(coords[joint]), tuple(coords[parent]), color, thickness, cv2.LINE_AA)
+            cv2.circle(image, tuple(coords[joint]), 3, color, -1, cv2.LINE_AA)
+    if reference is not None:
+        draw(reference-reference[0], (110,225,110), 2)
+        cv2.putText(image, 'GT: green   Prediction: orange', (25, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, .6, (225,225,225), 1, cv2.LINE_AA)
+    draw(relative, (60,160,245), 3)
     cv2.putText(image,'3D | perspective',(25,325),cv2.FONT_HERSHEY_SIMPLEX,.65,(220,220,220),1,cv2.LINE_AA)
     return image
 
 
-def write_video(destination, rows, predictions, candidates, local, images, fps=20, joints_for=None):
+def write_video(destination, rows, predictions, candidates, local, images, fps=20, joints_for=None, reference=None):
     import cv2
 
     columns = min(5,len(candidates))
@@ -145,7 +151,7 @@ def write_video(destination, rows, predictions, candidates, local, images, fps=2
                   joints_for(local,frame) if joints_for else None)
             joints = predictions[index-1] if index else None
             title = f'RECONSTRUCTION  |  Frame {frame}'
-            _tile(cv2,canvas,_skeleton(cv2,joints),414,12,854,350,title,True)
+            _tile(cv2,canvas,_skeleton(cv2,joints, reference[index-1] if index and reference is not None else None),414,12,854,350,title,True)
             tile_width = (width-12)//columns
             for i,source in enumerate(candidates):
                 bright = source in selected
@@ -162,7 +168,7 @@ def write_video(destination, rows, predictions, candidates, local, images, fps=2
 
 
 def export_outputs(output, history, learned, local, all_views, warmup, candidates, requester,
-                   predictions, images, omitted_frames, random_matched=None, joints_for=None, diagnostics=None):
+                   predictions, images, omitted_frames, random_matched=None, joints_for=None, diagnostics=None, reference=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -191,11 +197,11 @@ def export_outputs(output, history, learned, local, all_views, warmup, candidate
         'frames':[warmup,*learned]})
     with (output/'frames.csv').open('w',encoding='utf-8',newline='') as stream:
         writer=csv.writer(stream)
-        writer.writerow(['policy','raw_frame','mpjpe_mm','requests','selected_ids','refresh_ids','triangulated_joints'])
+        writer.writerow(['policy','raw_frame','mpjpe_mm','requests','selected_ids','subset_index','triangulated_joints'])
         for label,rows in methods.items():
             for row in rows:
                 writer.writerow([label,row['frame'],row['mpjpe_mm'],len(row['selected']),
-                                 ' '.join(row['selected']),' '.join(row.get('refresh',())),row['triangulated_joints']])
+                                 ' '.join(row['selected']),row.get('selected_subset_index', ''),row['triangulated_joints']])
     plot = output/'figures'
     plot.mkdir(exist_ok=True)
     fig,axes = plt.subplots(2,2,figsize=(13,8),layout='constrained')
@@ -219,4 +225,4 @@ def export_outputs(output, history, learned, local, all_views, warmup, candidate
     fig.savefig(plot/'overview.pdf')
     plt.close(fig)
     if images:
-        write_video(output/'multiview_selection.mp4',[warmup,*learned],predictions,candidates,requester,images,joints_for=joints_for)
+        write_video(output/'multiview_selection.mp4',[warmup,*learned],predictions,candidates,requester,images,joints_for=joints_for,reference=reference)

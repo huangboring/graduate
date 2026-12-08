@@ -20,14 +20,14 @@ class Observation:
     prior_timestamp: float | None = None
     # Known reconstruction inputs; never passed to the selector feature encoders.
     backend_context: dict[str, Any] = field(default_factory=dict)
+    frame_id: int | None = None  # Capture frame, never inferred from seconds.
 
 
 @dataclass(frozen=True)
 class Geometry:
-    """Estimated geometry available before request; not an external current summary.
+    """Legacy prepared-file geometry record; VSAS recomputes G9 from acquired cameras.
 
-    Four value slots plus masks. Current camera_geometry fills overlap and optical
-    axis dot product in slots 0 and 3; the two unused slots stay zero and masked.
+    Kept only to read old numeric replay files. Never passed to VSAS scoring.
     """
     values: np.ndarray
     valid: np.ndarray
@@ -46,3 +46,4 @@ class Packet:
     confidence: np.ndarray | None = None
     # Camera metadata acquired after selection; optional DINO is baseline-only.
     payload: dict[str, Any] = field(default_factory=dict)
+    frame_id: int | None = None

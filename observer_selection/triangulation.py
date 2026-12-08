@@ -3,7 +3,8 @@ import math
 
 import numpy as np
 
-from .types import Geometry, Observation
+from .types import Observation
+from .calibration import rigid
 
 
 def _camera(view):
@@ -13,38 +14,56 @@ def _camera(view):
     return np.asarray(view.payload['camera_to_world']), np.asarray(view.payload['intrinsics'])
 
 
-def _sector(pose, half_fov, radius):
+def _sector(calibration, image_size, radius):
+    pose, k = calibration
+    width, height = image_size
     forward = pose[:2, 2]
-    if np.linalg.norm(forward) < 1e-6:
+    if np.linalg.norm(forward) < 1e-8:
+        return None
+    # Full rectified image boundary midpoints; keep principal-point and tilt effects.
+    pixels = np.array([[0., (height-1)/2, 1.], [width-1., (height-1)/2, 1.]])
+    rays = (pose[:3, :3] @ np.linalg.solve(k, pixels.T)).T[:, :2]
+    if np.any(np.linalg.norm(rays, axis=1) < 1e-8):
         return None
     yaw = math.atan2(forward[1], forward[0])
-    angles = np.linspace(yaw - half_fov, yaw + half_fov, 25)
+    offsets = np.arctan2(np.sin(np.arctan2(rays[:, 1], rays[:, 0])-yaw),
+                         np.cos(np.arctan2(rays[:, 1], rays[:, 0])-yaw))
+    low, high = sorted(offsets)
+    if not 1e-8 < high-low < math.pi:
+        return None  # Non-convex/degenerate horizontal approximation.
+    angles = np.linspace(yaw+low, yaw+high, 65)
     base = pose[:2, 3]
-    return np.vstack((base, base + radius * np.column_stack((np.cos(angles), np.sin(angles))))).astype('f4')
+    return np.vstack((base, base+radius*np.column_stack((np.cos(angles), np.sin(angles)))))
 
 
-def camera_geometry(local, source, acquired_at, static, now, local_width, source_width, radius=5.0):
+def camera_geometry(local, source, local_size, source_size, radius=5.0):
+    """G9: local/source world positions / radius, overlap, axis dot, sector flag.
+
+    Source calibration MUST be the last acquired calibration, for every source.
+    Camera age is supplied separately as f-last_frame; there is no static-camera exception.
+    """
     import cv2
-
-    def sector(calibration, width):
-        pose, k = calibration
-        # Midpoint principal-point approximation; all inputs use rectified pixels.
-        return _sector(pose, math.atan(width / (2 * k[0, 0])), radius)
-
-    left, right = sector(local, local_width), sector(source, source_width)
-    overlap = 0.0
-    has_overlap = left is not None and right is not None
-    if has_overlap:
-        # Translate both polygons before the float32 polygon-area computation.
-        origin = left[0].copy()
-        left, right = left-origin, right-origin
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError('Radius must be positive finite metres')
+    for pose, k in (local, source):
+        rigid(pose, 'geometry camera')
+        if np.shape(k) != (3, 3) or not np.isfinite(k).all() or np.linalg.det(k) <= 0:
+            raise ValueError('Invalid camera intrinsics')
+    for size in (local_size, source_size):
+        if len(size) != 2 or min(size) <= 1:
+            raise ValueError('Image size must be (width,height), both greater than one')
+    left, right = _sector(local, local_size, radius), _sector(source, source_size, radius)
+    overlap = 0.
+    computable = left is not None and right is not None
+    if computable:
+        origin = left[0]
+        left, right = (left-origin).astype('f4'), (right-origin).astype('f4')
         area, _ = cv2.intersectConvexConvex(left, right)
-        overlap = float(np.clip(area / cv2.contourArea(left), 0, 1))
+        overlap = float(np.clip(area / cv2.contourArea(left), 0., 1.))
     a, b = local[0][:3, 2], source[0][:3, 2]
-    dot = float(np.clip(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)), -1, 1))
-    return Geometry(np.array([overlap, 0., 0., dot], dtype='f4'),
-                    np.array([has_overlap, False, False, True]),
-                    now if static else acquired_at, 'local_estimate' if static else 'history')
+    dot = float(np.clip(a @ b, -1., 1.))
+    return np.array([*(local[0][:3, 3]/radius), *(source[0][:3, 3]/radius),
+                     overlap, dot, float(computable)], dtype='f4')
 
 
 def triangulate_views(views, head_position, head_rotation, scores, min_confidence=.15,

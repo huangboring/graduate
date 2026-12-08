@@ -1,0 +1,26 @@
+{
+  "train": [
+    {
+      "prepared": "../data/prepared/TRAIN_PREPARED",
+      "sequence": "../data/EgoHumans/TRAIN_SCENE/TRAIN_SEQUENCE",
+      "sources": [
+        "aria03",
+        "aria04",
+        "cam01",
+        "cam02"
+      ]
+    }
+  ],
+  "validation": [
+    {
+      "prepared": "../data/prepared/VALIDATION_PREPARED",
+      "sequence": "../data/EgoHumans/VALIDATION_SCENE/VALIDATION_SEQUENCE"
+    }
+  ],
+  "test": [
+    {
+      "prepared": "../data/prepared/TEST_PREPARED",
+      "sequence": "../data/EgoHumans/TEST_SCENE/TEST_SEQUENCE"
+    }
+  ]
+}

@@ -1,80 +1,70 @@
-"""ID-addressed source state. A GRU updates H; packets supply camera metadata."""
+"""Per-source observation memory D; camera metadata is stored separately."""
 from dataclasses import dataclass, replace
-import math
 
 import numpy as np
 import torch
 
 from .calibration import rigid
+from .features import frame_number
 
 
 @dataclass(frozen=True)
 class SourceState:
-    hidden: torch.Tensor
-    observed_at: float
-    requested_at: float
+    memory: torch.Tensor  # Q_j,f, before acquisition at f
+    last_frame: int
+
+
+@dataclass(frozen=True)
+class CameraState:
     camera_to_world: np.ndarray
     intrinsics: np.ndarray
-    update_count: int
+    frame_id: int
 
 
 class SourceStateBank:
     def __init__(self, target_id):
         self.target_id = target_id
         self.records: dict[str, SourceState] = {}
-        self.last_requested: dict[str, float] = {}
+        self.cameras: dict[str, CameraState] = {}
+        self.update_counts: dict[str, int] = {}
 
-    def mark_requested(self, sources, now):
-        if not math.isfinite(now):
-            raise ValueError('Request time must be finite seconds')
-        for source in sources:
-            self.last_requested[source] = now
-            if source in self.records:
-                self.records[source] = replace(self.records[source], requested_at=now)
-
-    def update_many(self, packets, selected, now, selector):
-        """Validate the complete response before committing any H/camera/time."""
-        if not math.isfinite(now):
-            raise ValueError('Response time must be finite seconds')
+    def update_many(self, packets, selected, current_frame, selector):
+        """Validate/compute a whole response before committing any memory or camera."""
         packets, selected = tuple(packets), tuple(selected)
-        names = tuple(packet.observer_id for packet in packets)
+        names = tuple(p.observer_id for p in packets)
         if len(set(selected)) != len(selected) or len(set(names)) != len(names) or set(names) != set(selected):
             raise ValueError('Response must contain exactly one packet per selected source')
-        validated = []
+        updates, cameras = {}, {}
         for packet in packets:
             old = self.records.get(packet.observer_id)
-            timestamp = float(packet.timestamp)
+            f = frame_number(packet)
             if packet.target_id != self.target_id:
-                raise ValueError('Source packet belongs to a different target T')
-            if not math.isfinite(timestamp) or timestamp > now:
-                raise ValueError('Source capture time must be finite and not in the future')
-            if old is not None and timestamp <= old.observed_at:
-                raise ValueError('Source packet must be newer than its stored observation')
+                raise ValueError('Source packet belongs to a different target')
+            if f != current_frame:
+                raise ValueError('Replay acquisition must match the requested capture frame')
+            if old is not None and f <= old.last_frame:
+                raise ValueError('New source frame must be newer than stored frame')
             camera = rigid(packet.payload['camera_to_world'], 'source camera').copy()
-            intrinsics = np.asarray(packet.payload['intrinsics'], dtype='f8').copy()
-            if (intrinsics.shape != (3, 3) or not np.isfinite(intrinsics).all()
-                    or intrinsics[0, 0] <= 0 or intrinsics[1, 1] <= 0
-                    or not np.allclose(intrinsics[2], [0, 0, 1])
-                    or abs(np.linalg.det(intrinsics)) < 1e-12):
+            k = np.asarray(packet.payload['intrinsics'], dtype='f8').copy()
+            if (k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
+                    or not np.allclose(k[2], [0, 0, 1]) or abs(np.linalg.det(k)) < 1e-12):
                 raise ValueError('Invalid source pinhole intrinsics')
-            validated.append((packet, old, camera, intrinsics))
-        updates = {}
-        for packet, old, camera, intrinsics in validated:
-            hidden = selector.update_source(packet, old.hidden if old else selector.initial_state(),
-                                            old.observed_at if old else None)
+            memory = selector.update_source(packet, old.memory if old else selector.initial_state(),
+                                             old.last_frame if old else None)
             camera.setflags(write=False)
-            intrinsics.setflags(write=False)
-            updates[packet.observer_id] = SourceState(
-                hidden, float(packet.timestamp), self.last_requested.get(packet.observer_id, now),
-                camera, intrinsics, old.update_count + 1 if old else 1)
+            k.setflags(write=False)
+            updates[packet.observer_id] = SourceState(memory, f)
+            cameras[packet.observer_id] = CameraState(camera, k, f)
         self.records.update(updates)
+        self.cameras.update(cameras)
+        for source in updates:
+            self.update_counts[source] = self.update_counts.get(source, 0) + 1
 
-    def ages(self, sources, now):
-        ages = [now - self.records[source].observed_at for source in sources]
-        if any(not math.isfinite(age) or age < 0 for age in ages):
-            raise ValueError('Stored observations cannot be newer than the decision time')
+    def ages(self, sources, current_frame):
+        ages = [current_frame - self.records[source].last_frame for source in sources]
+        if any(age < 0 for age in ages):
+            raise ValueError('Future source memory is unavailable before selection')
         return ages
 
     def detach(self):
-        self.records = {source: replace(state, hidden=state.hidden.detach())
-                        for source, state in self.records.items()}
+        self.records = {s: replace(v, memory=v.memory.detach()) for s, v in self.records.items()}

@@ -1,56 +1,51 @@
-# 目前程式的流程與資料契約
+# 目前方法：VSAS，2026-12-08
 
-## 觀測與來源狀態
+## 資料契約
 
-目標為 T；重建端是 O₀；外部來源是 O′ᵢ。來源裝置只需按協議提供影像、來源ID、拍攝時間、相機內參與拍攝位姿。姿態偵測、編碼、GRU、評分與重建皆在 O₀ 計算。目前程式讀取預先提取的逐幀回放封包，用以模擬這個順序，不是已完成的即時網路程式。
+目標 T、本機 O0、來源 O'_j；影像 I_j,f 不加 prime。f 是原始影像幀號。Observation/Packet 保留 timestamp 供準備檔對齊與同步驗證；模型特徵只使用明確 frame_id。
 
-每筆觀測包含13×2像素座標、13個[0,1]信心、人物框及整體觀測是否可用。不可用觀測仍是一筆已收到影像的處理結果；和封包完全未到達不同。目前 compact 編碼只接受整體視角可用性，拒絕各關節混用的缺失遮罩。可用性不等於物理可見性，也不保證身份或關節正確。
+主機預先取得所有來源一次初始化。每幀順序是：更新本機 E/Q → 讀來源 D 與最近取得相機 → 計算 G/Z → 評估全部候選組合 → argmax → 取得當幀所選來源 → 更新這些來源的 D/相機 → 重建 → 下一幀。
 
-本機每關節 `[normalized_x, normalized_y, confidence, rate_x, rate_y]` 共65維，附加 `[center_x/scale,center_y/scale,log1p(scale),log1p(previous_gap),view_available,rate_available]` 共71維。`scale=max(box_width,box_height)`；rate使用各幀自己的框正規化位置差除秒數，包含人物、相機與框的影響，不是世界速度。來源每關節 `[normalized_x,normalized_y,confidence]` 共39維，加 `[view_available,log1p(capture_gap)]` 共41維。
+D[source_id] = SourceState(memory=Q_j,f, last_frame=f_j_last)。相機 metadata 分開保存 CameraState(camera_to_world, intrinsics, frame_id)。只有已取得影像的來源會更新。更新前整批驗證及計算，全部成功才寫入；未含目標的已取回影像也更新 memory 和 last_frame。不存在強制重訪或請求時間欄位。
 
-本機 MLP71→128→64 得 E；GRU64→64 在每輪處理最近最多4筆重新編碼的本機觀測，初始隱藏狀態為零，得到 Q。來源 MLP41→128→64 得 E′；來源 GRUCell 以新 E′ 和對應舊 H 更新 H64，來源沒有新觀測時不執行 GRU。
+同步回放要求來源當幀照片與本機具有相同拍攝幀號。非同步網路延遲不在本實作範圍；不能以未取得來源當幀位姿計算選擇前幾何。
 
-狀態字典 `SourceStateBank.records[source_id]` 保存 `hidden`、`observed_at`、`requested_at`、`camera_to_world`、`intrinsics`、`update_count`。其中 `observed_at` 是最新影像的拍攝時間；資料年齡在決策時以 `now-observed_at` 計算。`requested_at` 記錄請求嘗試，不能用來把未收到影像者的資料年齡歸零。update_count僅供除錯追蹤，不進入網路。
+## 特徵順序
 
-## 回合邊界
+本機 X71：每關節 `(normalized_x, normalized_y, confidence, delta_x, delta_y)`，13×5；再接 `(box_center_x/long_side, box_center_y/long_side, log1p(long_side_pixels), previous_frame_gap, target_observation_available, adjacent_difference_available)` 六值。
 
-初始化一次取得全部來源。第k輪依序為：
+Delta 為正規化關節的相鄰幀差，不除以秒數。缺少觀測／不相鄰時 delta 填零，差值可用值為零。可用值不是可見性或姿態正確性的保證。信心沿用準備檔的明確轉換政策。
 
-1. 本機影像處理，產生 Eₖ、Qₖ。
-2. 讀取 Bₖ 中每個來源已保存的 H、拍攝時間與相機資訊，計算年齡及幾何。
-3. 共用評分頭計算本機與來源分數，再決定 Sₖ；此步不能讀取本輪遠端封包。
-4. 向選中的來源請求當前影像。回放程式在此才取得相應封包。
-5. 取得新觀測後，逐ID更新對應 H 和 metadata，形成下輪可讀的 Bₖ₊₁；其他來源原值保留。整批回應驗證失敗時不部分寫入 H 或相機資料。
-6. 當前本機及選中取得的外部觀測進行幾何融合與重建，再進入下一輪。
+來源 X41：每關節 `(normalized_x, normalized_y, confidence)`，13×3；再接 `(target_observation_available, acquisition_frame_gap)`。沒有取得新影像時不重新編碼來源。
 
-這是同步回放約定：本輪請求在本輪取得並更新，**新的來源記憶到下一輪評分才會讀取**。沒有把通信延遲設定成固定一幀。融合可以在本輪使用實際取得的新影像，不從舊記憶解碼假關節。
+本機與來源各使用自己的 MLP／GRU。MLP：input→128→64，包含第一層 LayerNorm 與 GELU。每幀本機 GRU 零初始化，最多處理四筆 E；原始觀測緩衝保留五筆，以正確計算最早一筆 E 的前一幀差值。來源 GRUCell 保留按來源 ID 的持續 Q。
 
-## 幾何與評分
+G9 固定順序：`P_local[3]/Radius, P_source_last[3]/Radius, overlap, axis_dot, sector_computable`。位置取相機至世界變換 M 的平移；光軸取旋轉矩陣第三欄。左右邊界中點先經 K^-1、R，再投影水平面，形成同 Radius 的扇形近似；交集面積除本機扇形面積。旗標為零時交疊率填零，但位置與完整光軸內積仍保留。幀齡在 G 外，以 f-f_last 單獨提供。Z = Linear74→64([Q_source,G,frame_age])。
 
-相機使用整流後針孔 K3×3、camera-to-world T4×4。以水平投影光軸和 `atan(width/(2fx))` 近似水平半視野，生成半徑5m扇形。5m是工程設定，非硬體規格或遮擋模型；需敏感度實驗才可宣稱最佳。整流後 width1408、fx704 對應約90°，不能直接拿 Aria 原始魚眼110°替代。固定相機各用自己的 K。
+## 組合評分
 
-交疊值為交集面積除以本機扇形面積，非IoU。光軸內積是兩相機世界座標前向單位向量內積。相同交疊與夾角仍可能對應不同場景，不足以唯一描述遮擋。選擇前的移動來源位姿使用最近已取得值，非免費取得當前姿態。
+候選 C 是外部來源子集，本機永遠參與。固定二進位順序列舉所有 2^N 子集，不使用組合索引或來源 ID 的學習嵌入。
 
-G9實際排列為 `[overlap,0,0,optical_dot,overlap_available,0,0,1,log1p(geometry_age)]`。兩個未使用的幾何欄位因既有格式保留為零，圖中不將其畫成額外物理量。固定相機geometry_age為零；來源觀測age仍可能增加。
+本機 E 作 Query；本機 E 和各來源 Z 作 Key/Value。4 heads × 16。Q/K/V 投影與相似度各算一次，所有候選在批次維度處理。每候選先把不屬於該組合的 logits 設為 -inf，再 Softmax；本機一定保留，因此不會出現全部 -inf。之後加權 Value、串接 heads、Linear、Add(E)+LayerNorm、FFN64→128→64、Add+LayerNorm 得 H(C)。[H(C),Q_local] 經 MLP128→64→32→1 得 raw score；Sigmoid 作 0--1 顯示分數。預測分數只表示同幀排序，不是經校準的成功機率。
 
-`Z=LayerNorm(Linear([H64,G9,log1p(A)]74))`。同一評分頭128→64→32→1計算 `[Q,LN(E)]` 及 `[Q,Z]`。分數是任意實數，非ViTPose信心。Attention對照是在相同本機／來源內容上做4-head self-attention＋殘差LayerNorm，再進入相同Q／評分頭；沒有另一套來源或本機頭。
+argmax 使用 raw score（與 Sigmoid 理論排序相同，數值更穩定）；同 raw score 時取候選順序第一組。不依請求數或幀齡額外改選擇結果。
 
-選擇所有分數大於本機的來源。年齡達1s的來源另依最早到期時間排序，強制加入最前1個；每輪重新產生排序，不會因未排到而重複入列，取得更新後自然移到隊尾。這個1個是強制重訪名額，沒有把所有選擇限制為1個或2個。
+## 教師、重建與排序損失
 
-Random matched count對照使用Learned同一幀的選擇數及強制重訪ID，其餘名額以固定亂數種子抽取，因此是控制請求數與重訪條件的比較，並非獨立執行另一套重訪排程。
+既有原版 Exo40→512 投影加上殘差52→512適配層。適配層先用 train 序列全來源 MPJPE 擬合；之後固定全部重建端，不讓排序損失更新。顯式 --adapter-from 可導入有相同資料／官方權重的舊適配層，但保存其 legacy 訓練協議，不宣稱原版重現。
 
-## 三角化與重建邊界
+每個候選共用已取得的歷史幾何，只變當幀來源。過去視窗最多為後端指定長度（官方預設96），取最後一幀輸出，沒有未來資料。開頭 padding 用初始化全來源幾何及第一筆可用 tracking。所有候選使用同一 padding。地板使用初始參考姿態，tracker 由 SMPL 合成；僅供重建及教師，不能進入 VSAS。
 
-所有實際取得的當前視角統一做信心加權射線最小平方；信心至少0.15、視差至少2°、重投影誤差最多24px且深度正值才保留三角化。幾何條件不足使用最高信心單視角、以頭部距離近似深度。狀態0為缺失、1為回退、2為三角化。
+p_ab = sigmoid((error_b-error_a)/tau)，p_hat_ab = sigmoid(raw_a-raw_b)。loss = BCEWithLogits(raw_a-raw_b,p_ab)。與論文 BCE(p_hat,p) 等價，但避免先算 Sigmoid 的數值不穩定。每幀對不重複配對平均，再對區段的有監督幀平均。tau 預設10 mm，內部換算0.01 m；不是固定組合的分類標籤。
 
-輸入 Exo 的13×3值是頭部相對座標轉到頭部座標系並乘信心的幾何表示。既有40→512投影保留，52→512可訓練殘差適配層處理三角化分支；圖中合稱 Exo embedding。這個適配層已存在於上一版串接，本次沒有新增信心 ScoreNet。重建使用96幀既有Transformer，不保證最終姿態逐幀因果。
+教師快取以 frozen adapter／replay hash、歷史 tracking／幾何、當幀候選幾何及參考姿態辨識，不能把上一 epoch 隨機歷史的標籤當成目前歷史。教師可讀當幀全來源，但只在模型選擇完成後作離線監督，當幀分數不接收這些資料。
 
-EgoNet的頭部與雙腕輸入屬於目標T，不是觀測者O₀。實驗從目標SMPL FK取得追蹤，地板來自參考姿態，結果僅能按這個條件解讀。
+預設每8個決策幀產生排序監督，32幀進行一次截斷反向傳播，來源 Q 數值跨區段保留且梯度截斷。新的獨立序列全量重新初始化。探索僅在訓練歷程，以 seed=2026+epoch 的 RNG 隨機取得一個子集；評估永遠 argmax。沒有重訪、成本或熵損失。
 
-## 損失與快取
+## 切分、續訓與結果
 
-適配層階段：全部外部視角，最小化22關節三維位置平均歐氏誤差，其他重建權重與選擇器不更新。
+可用 JSON train/validation/test 清單，多個完整序列。相同原始序列不能跨集合。每個資料項可指定來源集合。驗證以逐幀選中組合的完整 MPJPE 選 best.pt，test 不參與選模。沒有驗證資料時明確標示 in-sample，最後一個 checkpoint 供結果輸出。
 
-評分器階段：凍結適配層。在最多8來源的離線資料中枚舉子集，每隔8幀算標籤；一個被測幀更換子集，其餘96幀視窗維持固定隨機雙來源背景。令子集能量為被選來源的 `sᵢ-s₀` 總和，以softmax得到合法子集的分布，強制重訪來源必須包含。損失為期望的 `(MPJPE_m + cost×請求數)`，再加熵正則（實作是負熵，溫度0.0005m），共同除以0.005m調整尺度。預設cost0.002m＝每額外請求2mm成本。基準最小值的扣除不影響梯度。
+checkpoint.pt 保留最新 optimizer/epoch/history；best.pt 保留最低驗證 MPJPE。重要輸入、教師、特徵、幀號、半徑、損失及超參數都納入續訓契約。舊評分器與舊標籤不能續用。模型可評估來源 ID／數量不同的新集合（最多8個），但這不等於已證明泛化。
 
-訓練以Bernoulli採樣來源維持探索的記憶歷史，部署評估使用嚴格大於本機的決策；此處沒有額外REINFORCE損失。快取綁定適配層checkpoint雜湊、replay雜湊、目標、來源順序、幀數與stride，避免兩個模型共用錯誤標籤。這些局部反事實標籤不保證對整段閉環記憶策略最優，更多epoch也不保證誤差持續下降。
+逐幀動畫及 baseline 使用同一初始化、同一 tracking、同一因果視窗。沒有丟棄尾端不足96幀的資料。預測與 GT 的綠色／橘色疊圖以各自根關節對齊顯示；數值 MPJPE 使用原本共同座標，並非動畫對齊後再計算。

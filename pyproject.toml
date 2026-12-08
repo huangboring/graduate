@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "observer-selection-v1"
-version = "5.0.0"
+version = "6.0.0"
 description = "Causal pre-acquisition observer selection with recurrent source memory"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.26", "torch>=2.2", "PyYAML>=6"]
+dependencies = ["numpy>=1.26", "torch>=2.2", "PyYAML>=6", "opencv-python", "matplotlib>=3.8"]
 
 [project.optional-dependencies]
 data = ["Pillow", "imageio[ffmpeg]"]
